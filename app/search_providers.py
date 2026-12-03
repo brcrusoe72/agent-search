@@ -690,6 +690,109 @@ class BrowserDiscoveryProvider(SearchProvider):
                                 response_time_ms=round((time.monotonic() - start) * 1000, 1))
 
 
+YOUCOM_MCP_URL = "https://api.you.com/mcp/free"
+YOUCOM_USER_AGENT = (
+    "AgentSearch/2.0 youdotcom-integration/brcrusoe72-agent-search "
+    "(+https://github.com/brcrusoe72/agent-search)"
+)
+YOUCOM_MAX_RESULTS = 50
+YOUCOM_MAX_BYTES = 2_000_000
+_YOUCOM_STATUS_MESSAGES = {
+    401: "access denied (401)",
+    402: "payment or a key is required for this request (402); no paid fallback is attempted",
+    403: "access denied (403)",
+    429: "free-profile rate limit reached (429); no paid fallback is attempted",
+}
+
+
+class YoucomProvider(SearchProvider):
+    """Opt-in You.com web search over the free hosted MCP profile.
+
+    Only used when a request selects ``mode=youcom``. It talks to one endpoint
+    (the free MCP profile), never sends a key, and never falls back to the paid
+    REST API: a denied or rate-limited response is reported as an upstream error.
+    """
+
+    name = "youcom"
+    engine_name = "youcom"
+
+    async def _search(self, client: httpx.AsyncClient, query: str, count: int) -> list[dict]:
+        bound = max(1, min(int(count), YOUCOM_MAX_RESULTS))
+        response = await client.post(
+            YOUCOM_MCP_URL,
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "you-search", "arguments": {"query": query, "count": bound}},
+            },
+            headers={
+                "Accept": "application/json, text/event-stream",
+                "Content-Type": "application/json",
+                "User-Agent": YOUCOM_USER_AGENT,
+            },
+            timeout=self.timeout,
+        )
+        if response.status_code >= 400:
+            raise ValueError(
+                "You.com free MCP " + _YOUCOM_STATUS_MESSAGES.get(response.status_code, f"returned HTTP {response.status_code}")
+            )
+        if len(response.content) > YOUCOM_MAX_BYTES:
+            raise ValueError("You.com free MCP response exceeds size limit")
+        message = self._rpc_result(response.text)
+        if message.get("error"):
+            error = message["error"]
+            detail = error.get("message") if isinstance(error, dict) else error
+            raise ValueError(f"You.com free MCP error: {_safe_text(detail, 200)}")
+        result = message.get("result")
+        if not isinstance(result, dict):
+            raise ValueError("Invalid You.com MCP response")
+        blocks = result.get("content")
+        text = next((b.get("text") for b in blocks if isinstance(b, dict) and b.get("type") == "text"), None) \
+            if isinstance(blocks, list) else None
+        if result.get("isError"):
+            raise ValueError(f"You.com free MCP tool error: {_safe_text(text, 200)}")
+        try:
+            data = json.loads(text)
+            sections = data["results"]
+            web = sections["web"]
+        except (TypeError, KeyError, ValueError) as exc:
+            raise ValueError("Invalid You.com MCP search payload") from exc
+        rows = list(web) if isinstance(web, list) else None
+        news = sections.get("news")
+        if rows is None or (news is not None and not isinstance(news, list)):
+            raise ValueError("Invalid You.com MCP search payload")
+        results = []
+        for item in rows + (news or []):
+            if not isinstance(item, dict) or not item.get("url"):
+                continue
+            contents = item.get("contents") if isinstance(item.get("contents"), dict) else {}
+            highlights = contents.get("highlights") or item.get("snippets") or []
+            snippet = item.get("description") or (" ".join(str(h) for h in highlights[:2]) if isinstance(highlights, list) else "")
+            results.append(self._result(item.get("title"), item.get("url"), snippet))
+            if len(results) >= bound:
+                break
+        return results
+
+    @staticmethod
+    def _rpc_result(body: str) -> dict:
+        """Return the JSON-RPC message for id 1 from a JSON or event-stream body."""
+        candidates = []
+        stripped = body.strip()
+        if stripped.startswith("{"):
+            candidates.append(stripped)
+        else:
+            candidates.extend(line[5:].strip() for line in body.splitlines() if line.startswith("data:"))
+        for raw in candidates:
+            try:
+                message = json.loads(raw)
+            except ValueError:
+                continue
+            if isinstance(message, dict) and message.get("id") == 1 and ("result" in message or "error" in message):
+                return message
+        raise ValueError("Invalid You.com MCP response")
+
+
 PROVIDERS: dict[str, SearchProvider] = {
     "browser": BrowserDiscoveryProvider(),
     "mdn": MDNProvider(),
@@ -704,4 +807,5 @@ PROVIDERS: dict[str, SearchProvider] = {
     "crossref": CrossrefProvider(),
     "openalex": OpenAlexProvider(),
     "semantic_scholar": SemanticScholarProvider(),
+    "youcom": YoucomProvider(),
 }

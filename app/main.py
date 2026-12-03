@@ -389,6 +389,10 @@ SEARCH_STRATEGY_MODES: dict[str, tuple[SearchStrategyPack, ...]] = {
     "community": (
         _provider_pack("hackernews", "hackernews"),
     ),
+    # Opt-in only: no other mode includes it, and it never falls back to another source.
+    "youcom": (
+        _provider_pack("youcom", "you.com"),
+    ),
 }
 
 
@@ -1077,7 +1081,7 @@ async def search(
     q: str = Query(..., description="Search query"),
     count: int = Query(10, ge=1, le=50, description="Number of results"),
     engines: str | None = Query(None, description="Comma-separated engine names"),
-    mode: str | None = Query(None, description="Named strategy: general, browser, code, academic, news, private, reference, or community"),
+    mode: str | None = Query(None, description="Named strategy: general, browser, code, academic, news, private, reference, community, or youcom (opt-in)"),
     domain: str | None = Query(None, description="Filter results to this domain"),
     exclude_domains: str | None = Query(None, description="Comma-separated domains to exclude"),
     fetch: bool = Query(False, description="Fetch page content via kill chain"),
@@ -1185,7 +1189,7 @@ async def search(
 @app.get("/search/strategy", response_model=SearchResponse)
 async def search_strategy(
     q: str = Query(..., description="Search query"),
-    mode: str = Query("general", description="Named strategy: general, browser, code, academic, news, private, reference, or community"),
+    mode: str = Query("general", description="Named strategy: general, browser, code, academic, news, private, reference, community, or youcom (opt-in)"),
     count: int = Query(10, ge=1, le=50, description="Number of results"),
     domain: str | None = Query(None, description="Filter results to this domain"),
     exclude_domains: str | None = Query(None, description="Comma-separated domains to exclude"),
@@ -1207,7 +1211,7 @@ async def search_extract(
     q: str = Query(..., description="Search query"),
     count: int = Query(5, ge=1, le=20, description="Number of results"),
     engines: str | None = Query(None, description="Comma-separated engine names"),
-    mode: str | None = Query(None, description="Named strategy: general, browser, code, academic, news, private, reference, or community"),
+    mode: str | None = Query(None, description="Named strategy: general, browser, code, academic, news, private, reference, community, or youcom (opt-in)"),
 ) -> SearchResponse:
     """Search and extract content from top results via kill chain."""
     return await search(q=q, count=count, engines=engines, mode=mode, domain=None, exclude_domains=None, fetch=True)
