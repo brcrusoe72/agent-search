@@ -718,7 +718,10 @@ class YoucomProvider(SearchProvider):
 
     async def _search(self, client: httpx.AsyncClient, query: str, count: int) -> list[dict]:
         bound = max(1, min(int(count), YOUCOM_MAX_RESULTS))
-        response = await client.post(
+        # Stream the body and stop as soon as it passes the size cap, so an
+        # oversized response is never buffered in full.
+        async with client.stream(
+            "POST",
             YOUCOM_MCP_URL,
             json={
                 "jsonrpc": "2.0",
@@ -732,14 +735,25 @@ class YoucomProvider(SearchProvider):
                 "User-Agent": YOUCOM_USER_AGENT,
             },
             timeout=self.timeout,
-        )
-        if response.status_code >= 400:
-            raise ValueError(
-                "You.com free MCP " + _YOUCOM_STATUS_MESSAGES.get(response.status_code, f"returned HTTP {response.status_code}")
-            )
-        if len(response.content) > YOUCOM_MAX_BYTES:
-            raise ValueError("You.com free MCP response exceeds size limit")
-        message = self._rpc_result(response.text)
+        ) as response:
+            if response.status_code >= 400:
+                raise ValueError(
+                    "You.com free MCP " + _YOUCOM_STATUS_MESSAGES.get(response.status_code, f"returned HTTP {response.status_code}")
+                )
+            declared = response.headers.get("content-length", "")
+            if declared.isdigit() and int(declared) > YOUCOM_MAX_BYTES:
+                raise ValueError("You.com free MCP response exceeds size limit")
+            raw = bytearray()
+            async for chunk in response.aiter_bytes():
+                raw.extend(chunk)
+                if len(raw) > YOUCOM_MAX_BYTES:
+                    raise ValueError("You.com free MCP response exceeds size limit")
+            encoding = response.encoding or "utf-8"
+        try:
+            body = bytes(raw).decode(encoding, errors="replace")
+        except LookupError:
+            body = bytes(raw).decode("utf-8", errors="replace")
+        message = self._rpc_result(body)
         if message.get("error"):
             error = message["error"]
             detail = error.get("message") if isinstance(error, dict) else error

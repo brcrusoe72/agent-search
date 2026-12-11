@@ -176,3 +176,82 @@ def test_strategy_mode_youcom_uses_only_the_free_mcp_endpoint(monkeypatch, isola
     assert response.status_code == 200, response.text
     assert [r["url"] for r in response.json()["results"]][:1] == ["https://example.com/0"]
     assert set(seen) == {YOUCOM_MCP_URL}
+
+
+class _ChunkedBody(httpx.AsyncByteStream):
+    """Yields a body in fixed-size chunks and records how many were pulled."""
+
+    def __init__(self, body: bytes, chunk_size: int = 64 * 1024):
+        self.chunks = [body[i:i + chunk_size] for i in range(0, len(body), chunk_size)]
+        self.pulled = 0
+        self.closed = False
+
+    async def __aiter__(self):
+        for chunk in self.chunks:
+            self.pulled += 1
+            yield chunk
+
+    async def aclose(self):
+        self.closed = True
+
+
+def _padded_sse(total_bytes):
+    """An event-stream body padded with an SSE comment line to exactly total_bytes."""
+    base = _sse(_payload(2)).encode()
+    pad = total_bytes - len(base)
+    assert pad >= 2
+    return base + b":" + b"x" * (pad - 2) + b"\n"
+
+
+def _run_chunked(body: bytes, headers=None):
+    stream = _ChunkedBody(body)
+    seen = []
+
+    def handler(request):
+        seen.append(request)
+        return httpx.Response(200, headers={"content-type": "text/event-stream", **(headers or {})}, stream=stream)
+
+    async def go():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            return await YoucomProvider().search(client, "free web search", 5)
+
+    return asyncio.run(go()), seen, stream
+
+
+def test_chunked_response_just_under_size_cap_passes():
+    from app.search_providers import YOUCOM_MAX_BYTES
+
+    body = _padded_sse(YOUCOM_MAX_BYTES)
+    assert len(body) == YOUCOM_MAX_BYTES
+    response, seen, stream = _run_chunked(body)
+
+    assert response.upstream_status == "ok", response.upstream_errors
+    assert [r["url"] for r in response.results] == ["https://example.com/0", "https://example.com/1"]
+    assert stream.pulled == len(stream.chunks)
+    assert [str(r.url) for r in seen] == [YOUCOM_MCP_URL]
+
+
+def test_chunked_response_just_over_size_cap_fails_cleanly_and_stops_reading():
+    from app.search_providers import YOUCOM_MAX_BYTES
+
+    # One byte over the cap, followed by more chunks that must never be read.
+    body = _padded_sse(YOUCOM_MAX_BYTES + 1) + b":" + b"y" * (256 * 1024)
+    response, seen, stream = _run_chunked(body)
+
+    assert response.upstream_status == "error"
+    assert response.results == []
+    assert "size limit" in response.upstream_errors[0]
+    assert stream.pulled < len(stream.chunks)
+    assert stream.closed
+    assert [str(r.url) for r in seen] == [YOUCOM_MCP_URL]
+
+
+def test_declared_content_length_over_size_cap_is_rejected_before_reading():
+    from app.search_providers import YOUCOM_MAX_BYTES
+
+    response, seen, stream = _run_chunked(_sse(_payload(1)).encode(), headers={"content-length": str(YOUCOM_MAX_BYTES + 1)})
+
+    assert response.upstream_status == "error"
+    assert "size limit" in response.upstream_errors[0]
+    assert stream.pulled == 0
+    assert [str(r.url) for r in seen] == [YOUCOM_MCP_URL]
